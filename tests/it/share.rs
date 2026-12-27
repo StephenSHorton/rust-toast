@@ -356,6 +356,14 @@ fn a_program_can_keep_its_cards_to_itself() {
     a.post(sticky("Private"));
     assert!(!a.is_host() && !a.is_client() && !d.exists());
     assert_eq!(titles(ea), ["Private"]);
+    assert!(a.live().is_empty(), "it has no id");
+    a.post(Note {
+        id: "x".into(),
+        ..sticky("Named")
+    });
+    assert_eq!(a.live(), ["x"]);
+    a.close("x");
+    assert!(a.live().is_empty());
 
     let (eb, b) = program("Hearth", CORNER_BOTTOM_RIGHT, &d);
     let (ec, c) = program("Suzuri", CORNER_BOTTOM_RIGHT, &d);
@@ -384,4 +392,5 @@ fn an_update_reaches_the_shared_stack() {
     assert!(soon(|| titles(ea) == ["Host", "One"]), "{:?}", titles(ea));
     b.update(n("Two"));
     assert!(soon(|| titles(ea) == ["Host", "Two"]), "{:?}", titles(ea));
+    assert_eq!((a.live().len(), b.live()), (0, vec!["x".to_string()]));
 }

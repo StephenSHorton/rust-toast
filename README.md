@@ -152,6 +152,8 @@ For a program with a design system of its own, on Windows:
   time goes on.
 - `toast::update` gives a card new words without a sound and without starting
   its time again.
+- `toast::live()` lists the ids of the cards that are still up, for a program
+  that wants to know when one has run out.
 - `Config::width`, `gap`, `margin` (340, 8 and 20 dip) and `max_actions` (2)
   size the stack and say how many buttons a card may have.
 

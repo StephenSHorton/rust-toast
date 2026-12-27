@@ -201,6 +201,14 @@ pub fn play_sound(kind: Kind) {
     }
 }
 
+/// The ids of this program's cards that are still up, oldest first: how a
+/// program learns that one ran out or was pushed off a full stack, for
+/// which no callback runs. A [`Painter`] hears [`Painter::remove`] once the
+/// card is no longer among them. Cards without an id are left out.
+pub fn live() -> Vec<String> {
+    SHARE.live()
+}
+
 /// Whether any card is on screen.
 pub fn visible() -> bool {
     SHARE.visible()

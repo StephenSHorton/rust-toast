@@ -752,6 +752,20 @@ impl Share {
         }
     }
 
+    /// The ids of this program's cards that are still up, oldest first,
+    /// here or in another's stack.
+    pub fn live(&self) -> Vec<String> {
+        let st = lock(&self.st);
+        if matches!(st.role, Role::Client(_)) {
+            return st.mine.iter().map(|m| m.id.clone()).collect();
+        }
+        drop(st);
+        let notes = self.engine.notes().into_iter().map(|n| n.id);
+        notes
+            .filter(|id| !id.is_empty() && !id.starts_with(SHARED_MARK))
+            .collect()
+    }
+
     /// Whether any of this program's cards is up, here or in another's
     /// stack.
     pub fn visible(&self) -> bool {
