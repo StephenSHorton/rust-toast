@@ -46,6 +46,10 @@
 //! cursor though it is never active; with it off (`SPI_GETMOUSEWHEELROUTING`
 //! is focus) a `WH_MOUSE_LL` hook runs only while the stack is open and
 //! takes only the wheel steps over it.
+//!
+//! With a [`Painter`] ([`crate::set_painter`]) the card windows have no
+//! picture at all (`WS_EX_NOREDIRECTIONBITMAP`): they only take the mouse,
+//! and the painter shows the cards.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -87,19 +91,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SPI_GETCLIENTAREAANIMATION, SPI_GETMOUSEWHEELROUTING, SPI_SETWORKAREA,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
-    SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
+    SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos, SetWindowTextW,
     SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TranslateMessage, ULW_ALPHA,
     UnhookWindowsHookEx, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WH_MOUSE_LL, WM_APP,
     WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
     WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::ENGINE;
 use crate::confetti::{self, Burst};
 use crate::config::{Color, Config, Kind};
-use crate::engine::{Clear, FRAME_MS, Look, Mouse, Surface, TICK_MS, Wheel};
+use crate::engine::{
+    Clear, FRAME_MS, Glide, Look, Measured, Mouse, Painter, Surface, TICK_MS, Wheel,
+};
 use crate::layout::{
     BODY_GAP_DIP, BODY_LINE_DIP, BODY_SIZE_DIP, BUTTON_SIZE_DIP, CLEAR_LABEL, ICON_LEFT_DIP,
     ICON_SIZE_DIP, PAD_TOP_DIP, Part, Rect, TEXT_LEFT_DIP, TEXT_RIGHT_DIP, TITLE_DIP,
@@ -148,6 +154,15 @@ static STARTED: Once = Once::new();
 /// it plays, after a volume change has dropped it from the cache.
 type Held = (usize, [Option<Arc<[u8]>>; 4]);
 static HOLD: Mutex<Held> = Mutex::new((0, [None, None, None, None]));
+
+/// Makes the program's own painter, on the card thread.
+type Maker = Box<dyn FnOnce() -> Option<Box<dyn Painter>> + Send>;
+static MAKER: Mutex<Option<Maker>> = Mutex::new(None);
+
+/// See [`crate::set_painter`].
+pub fn set_painter(make: Maker) {
+    *MAKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(make);
+}
 
 fn host() -> HWND {
     HOST.load(Ordering::Acquire) as HWND
@@ -258,6 +273,10 @@ fn run() {
         return;
     }
     RUN_CFG.with(|r| *r.borrow_mut() = Some(c));
+    let make = MAKER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(p) = make.and_then(|m| m()) {
+        PAINTER.with(|m| *m.borrow_mut() = Some(p));
+    }
     HOST.store(h as isize, Ordering::Release);
     sync();
 
@@ -299,6 +318,8 @@ struct Backdrop {
 thread_local! {
     /// The Config the thread started with (class names, title).
     static RUN_CFG: RefCell<Option<Config>> = const { RefCell::new(None) };
+    /// Draws the cards in place of this file, when the program has one.
+    static PAINTER: RefCell<Option<Box<dyn Painter>>> = const { RefCell::new(None) };
     static WINS: RefCell<HashMap<isize, Win>> = RefCell::new(HashMap::new());
     static BY_KEY: RefCell<HashMap<u64, isize>> = RefCell::new(HashMap::new());
     /// The OS's dark mode as last read; cleared when a card hears it change.
@@ -356,6 +377,15 @@ fn lparam_is(lp: LPARAM, s: &str) -> bool {
         }
     }
     true
+}
+
+/// Asks the painter; `None` when the library draws the cards.
+fn painter<T>(f: impl FnOnce(&mut dyn Painter) -> T) -> Option<T> {
+    PAINTER.with(|p| p.borrow_mut().as_mut().map(|p| f(p.as_mut())))
+}
+
+fn painted() -> bool {
+    PAINTER.with(|p| p.borrow().is_some())
 }
 
 fn hwnd_of(key: u64) -> HWND {
@@ -724,9 +754,17 @@ impl Surface for Win32Surface {
             .unwrap_or_else(|| cfg.clone());
         let class = wide(&rc.card_class_name());
         let title = wide(&rc.app_name);
+        let painted = painted();
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | if painted {
+                        WS_EX_NOREDIRECTIONBITMAP
+                    } else {
+                        WS_EX_LAYERED
+                    },
                 class.as_ptr(),
                 title.as_ptr(),
                 WS_POPUP,
@@ -743,7 +781,9 @@ impl Surface for Win32Surface {
         if hwnd.is_null() {
             return false;
         }
-        unsafe { SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA) }; // fades in from nothing
+        if !painted {
+            unsafe { SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA) }; // fades in from nothing
+        }
         if cfg.capture_exclude {
             unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
         }
@@ -769,6 +809,21 @@ impl Surface for Win32Surface {
     fn draw(&mut self, look: &Look) {
         let h = hwnd_of(look.key);
         if h.is_null() {
+            return;
+        }
+        if painter(|p| p.draw(look)).is_some() {
+            // For the cursor, and for those who have windows read to them.
+            let name = wide(&if look.body.is_empty() {
+                look.title.clone()
+            } else {
+                format!("{}: {}", look.title, look.body)
+            });
+            WINS.with(|m| {
+                if let Some(w) = m.borrow_mut().get_mut(&(h as isize)) {
+                    w.look = Some(look.clone());
+                }
+            });
+            unsafe { SetWindowTextW(h, name.as_ptr()) };
             return;
         }
         // Called again for a card on screen when its look changes (theme,
@@ -831,14 +886,27 @@ impl Surface for Win32Surface {
             Some(r)
         });
         unsafe { SetWindowPos(hw, null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER) };
-        if resized == Some(true) {
+        if resized == Some(true) && !painted() {
             // Paint the new size now, not a frame late: the engine drew the
             // look for it just before.
             unsafe { UpdateWindow(hw) };
         }
     }
 
+    fn measure(&mut self, look: &Look) -> Option<Measured> {
+        painter(|p| p.measure(look))
+    }
+
+    fn glides(&self) -> bool {
+        painted()
+    }
+
+    fn glide(&mut self, key: u64, g: &Glide) {
+        painter(|p| p.glide(key, g));
+    }
+
     fn restack(&mut self, keys: &[u64]) {
+        painter(|p| p.restack(keys));
         // Each goes to the top of the topmost band in turn, so the last
         // ends up in front.
         for k in keys {
@@ -912,6 +980,7 @@ impl Surface for Win32Surface {
     }
 
     fn destroy(&mut self, key: u64) {
+        painter(|p| p.remove(key));
         let h = hwnd_of(key);
         BY_KEY.with(|m| m.borrow_mut().remove(&key));
         lock_handles().retain(|(k, _)| *k != key);
@@ -1079,6 +1148,9 @@ fn set_fade(h: HWND, a: u8, glass: bool) {
 
 /// Redraws every card with the backdrop it should have now.
 fn redo_backdrops() {
+    if painted() {
+        return; // the painter follows the OS by itself
+    }
     let looks: Vec<Look> =
         WINS.with(|m| m.borrow().values().filter_map(|w| w.look.clone()).collect());
     for l in &looks {
@@ -1301,7 +1373,9 @@ fn paint(h: HWND) {
     });
     let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
     let dc = unsafe { BeginPaint(h, &mut ps) };
-    if let Some(look) = look.as_ref().filter(|_| glass) {
+    if painted() {
+        // Nothing to paint on: this only tells Windows it was seen to.
+    } else if let Some(look) = look.as_ref().filter(|_| glass) {
         // Without its bitmaps it keeps the last frame: the solid paint has
         // no alpha, which over a live accent is the blown-out additive look.
         paint_glass(dc, look);

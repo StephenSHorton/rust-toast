@@ -53,10 +53,12 @@ use std::sync::LazyLock;
 pub use config::{
     Accents, CardAccent, Color, Config, DARK, Kind, LIGHT, Motion, Palette, Scheme, hex, rgb,
 };
-pub use engine::{CLEAR_KEY, Clear, Engine, Look, Mouse, Surface, Wheel};
+pub use engine::{
+    Area, CLEAR_KEY, Clear, Engine, Glide, Look, Measured, Mouse, Painter, Surface, Wheel,
+};
 pub use note::{
     Action, CORNER_BOTTOM_LEFT, CORNER_BOTTOM_RIGHT, CORNER_TOP_LEFT, CORNER_TOP_RIGHT, Callback,
-    Image, Note, Options,
+    Data, Image, Note, Options,
 };
 
 /// The process's cards.
@@ -122,6 +124,44 @@ pub fn current_options() -> Options {
 pub fn post(n: Note) {
     if platform::DRAWS {
         SHARE.post(n);
+    }
+}
+
+/// Gives the card with n's id new content, if it is up: no sound, and its
+/// time goes on where a [`post`] would start it again.
+pub fn update(n: Note) {
+    if platform::DRAWS {
+        SHARE.update(n);
+    }
+}
+
+/// Puts the stack in this rectangle instead of the active screen's work
+/// area, or takes it off the screen for a while ([`Area`]). The cards on
+/// screen follow.
+pub fn set_area(a: Area) {
+    if ENGINE.set_area(a) && platform::DRAWS {
+        platform::wake_if_started();
+    }
+}
+
+/// Lets the program draw its cards itself ([`Painter`]). `make` runs once
+/// on the card thread, when the first card opens, so call this before the
+/// first [`post`]; when it returns `None` the library draws after all.
+/// Windows only for now: false, and nothing changes, elsewhere.
+pub fn set_painter(make: impl FnOnce() -> Option<Box<dyn Painter>> + Send + 'static) -> bool {
+    #[cfg(windows)]
+    win32::set_painter(Box::new(make));
+    #[cfg(not(windows))]
+    drop(make);
+    cfg!(windows)
+}
+
+/// Measures, draws and places the cards on screen again, for a [`Painter`]
+/// whose own look changed or that lost what it had drawn.
+pub fn refresh() {
+    ENGINE.refresh();
+    if platform::DRAWS {
+        platform::wake_if_started();
     }
 }
 

@@ -633,6 +633,13 @@ impl Share {
         let changed = self.engine.configure(c);
         if changed {
             let mut st = lock(&self.st);
+            if !self.engine.config().share && matches!(st.role, Role::Host(_) | Role::Client(_)) {
+                // On its own from now on, with the cards it has up.
+                let corner = st.role.corner().unwrap_or_default().to_string();
+                self.leave(&mut st);
+                self.rejoin(&mut st, &corner);
+                return true;
+            }
             if let Role::Client(cl) = &st.role {
                 let m = Msg::Restyle(Box::new(self.engine.config()));
                 if send(&cl.out, &m).is_err() {
@@ -687,6 +694,25 @@ impl Share {
         }
         drop(st);
         self.post_here(n);
+    }
+
+    /// Gives this program's card with n's id new content, without a sound
+    /// and without starting its time again. In another program's stack the
+    /// time does start again (the wire knows only posts). Nothing when no
+    /// such card is up.
+    pub fn update(&'static self, n: Note) {
+        let mut st = lock(&self.st);
+        if matches!(st.role, Role::Client(_)) {
+            if st.mine.iter().any(|m| m.id == n.id) {
+                let o = self.engine.options();
+                self.send_post(&mut st, Note { silent: true, ..n }, &o);
+            }
+            return;
+        }
+        drop(st);
+        if self.engine.update(n) {
+            (self.wake)();
+        }
     }
 
     /// Takes the card with id down, without its callbacks.
@@ -883,6 +909,9 @@ impl Share {
             since: Instant::now(),
         };
         let Some(dir) = &self.dir else { return solo };
+        if !self.engine.config().share {
+            return solo;
+        }
         if fs::create_dir_all(dir).is_err() {
             return solo;
         }
@@ -1207,5 +1236,6 @@ fn remote_note(p: PostMsg, prefix: &str, out: &Arc<Mutex<TcpStream>>, pid: u32) 
             .collect(),
         on_click: p.clickable.then(|| cb(Msg::Click(p.serial))),
         on_dismiss: Some(cb(Msg::Dismiss(p.serial))),
+        data: None,
     }
 }

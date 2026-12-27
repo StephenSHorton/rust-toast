@@ -1,6 +1,7 @@
 //! The OS-agnostic model (go-toast note.go): notes, the stack, expiry and
 //! the person's options.
 
+use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -79,6 +80,35 @@ impl fmt::Debug for Image {
     }
 }
 
+/// Whatever a program wants its [`crate::Painter`] to know about a card
+/// beyond the note's own words. It stays in the process. Clones share the
+/// value, and two are equal only when they share it.
+#[derive(Clone)]
+pub struct Data(Arc<dyn Any + Send + Sync>);
+
+impl Data {
+    pub fn new<T: Any + Send + Sync>(v: T) -> Data {
+        Data(Arc::new(v))
+    }
+
+    /// The value, when it is a T.
+    pub fn get<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl PartialEq for Data {
+    fn eq(&self, o: &Data) -> bool {
+        Arc::ptr_eq(&self.0, &o.0)
+    }
+}
+
+impl fmt::Debug for Data {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Data")
+    }
+}
+
 /// One notification.
 #[derive(Clone, Default)]
 pub struct Note {
@@ -102,7 +132,8 @@ pub struct Note {
     pub expire: Duration,
     /// Stays until clicked, dismissed or closed.
     pub sticky: bool,
-    /// Up to two buttons (extra ones are dropped); the first is primary.
+    /// Up to two buttons ([`Config::max_actions`]; extra ones are dropped);
+    /// the first is primary.
     pub actions: Vec<Action>,
     /// A left click on the body. Without it a body click is a dismiss.
     pub on_click: Option<Callback>,
@@ -110,6 +141,9 @@ pub struct Note {
     /// `on_click`, or a sideways drag that threw it away). Not when it expires, is replaced, pushed off a full
     /// stack, or closed with [`crate::close`].
     pub on_dismiss: Option<Callback>,
+    /// For the program's own [`crate::Painter`]; the library's drawing
+    /// ignores it.
+    pub data: Option<Data>,
 }
 
 impl fmt::Debug for Note {
@@ -211,13 +245,18 @@ pub fn default_lifetime(n: &Note) -> Duration {
 /// Trims a note to what a card shows; `None` for a note with nothing to
 /// say. Go also replaces invalid UTF-8 with U+FFFD here; a Rust `String`
 /// is always valid, so that half has nothing to do.
-pub fn clean(mut n: Note) -> Option<Note> {
+pub fn clean(n: Note) -> Option<Note> {
+    clean_to(n, MAX_ACTIONS)
+}
+
+/// [`clean`], keeping up to `max` buttons ([`Config::max_actions`]).
+pub fn clean_to(mut n: Note, max: usize) -> Option<Note> {
     n.title = n.title.trim().to_string();
     n.body = n.body.trim().to_string();
     if n.title.is_empty() {
         n.title = std::mem::take(&mut n.body);
     }
-    n.actions.truncate(MAX_ACTIONS);
+    n.actions.truncate(max);
     if n.title.is_empty() { None } else { Some(n) }
 }
 
@@ -314,6 +353,22 @@ impl Stack {
             style,
         });
         (self.next, dropped)
+    }
+
+    /// Gives the card with n's id new content without starting its time
+    /// again; one that is fading goes on fading. False when none is up.
+    pub fn update(&mut self, n: Note) -> bool {
+        if n.id.is_empty() {
+            return false;
+        }
+        match self.cards.iter_mut().find(|c| c.note.id == n.id) {
+            Some(c) => {
+                c.note = n;
+                c.rev += 1;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Removes and returns the card with key (a click or dismiss).

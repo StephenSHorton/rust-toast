@@ -1048,6 +1048,7 @@ impl<B: Backend> Session<B> {
             actions,
             on_click,
             on_dismiss,
+            data: None,
         };
         {
             let mut live = lock(&self.live);

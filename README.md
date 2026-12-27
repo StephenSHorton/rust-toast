@@ -26,7 +26,7 @@ v0.2.0. It grew up inside Irori and is shared by suzuri and other apps.
 
 ```toml
 [dependencies]
-rust-toast = { git = "https://github.com/StephenSHorton/rust-toast", tag = "v0.7.0" }
+rust-toast = { git = "https://github.com/StephenSHorton/rust-toast", tag = "v0.8.0" }
 ```
 
 ```rust
@@ -130,6 +130,33 @@ each drawing its own stack on top of the others. Nothing to call: it is how
 
 Try it: `cargo run --example shared -- Hearth dark 2 12` and, at once in
 another terminal, `cargo run --example shared -- Suzuri light 2 10 600`.
+
+A program whose cards should stay its own (private words, or a look that
+does not mix) sets `Config::share` to false: it then neither hosts nor joins
+a stack, and nothing of its cards leaves the process. Its stack does not know
+of the shared one in the same corner, so give it another corner or place.
+
+## A look of your own
+
+For a program with a design system of its own, on Windows:
+
+- `toast::set_painter` takes a `toast::Painter`, which measures and draws the
+  cards in place of the library. The library keeps the stack, the plan of the
+  motion, the time and the mouse: each card has an invisible window that takes
+  the clicks and never the focus. The painter is told each card's way once
+  (`Glide`), so that a compositor can play it, and `Note::data` carries
+  whatever it needs beyond the words. `toast::refresh()` has everything drawn
+  again.
+- `toast::set_area` puts the stack in a rectangle of the program's choosing at
+  a scale of its choosing, or takes it off the screen for a while; the cards'
+  time goes on.
+- `toast::update` gives a card new words without a sound and without starting
+  its time again.
+- `Config::width`, `gap`, `margin` (340, 8 and 20 dip) and `max_actions` (2)
+  size the stack and say how many buttons a card may have.
+
+All of it is off by default: without these calls the cards look and behave
+as they did.
 
 ## Motion
 

@@ -340,3 +340,48 @@ fn a_host_turning_cards_off_hands_the_others_cards_over() {
     assert!(soon(|| b.is_host()), "b takes the corner");
     assert!(soon(|| titles(eb) == ["b"]), "{:?}", titles(eb));
 }
+
+/// A program that keeps its cards to itself writes nothing and joins
+/// nobody, and can leave a shared stack that way later.
+#[test]
+fn a_program_can_keep_its_cards_to_itself() {
+    let d = dir("alone");
+    let own = |app: &str| Config {
+        app_name: app.into(),
+        share: false,
+        ..Config::default()
+    };
+    let (ea, a) = program("Bar", CORNER_BOTTOM_RIGHT, &d);
+    a.configure(own("Bar"));
+    a.post(sticky("Private"));
+    assert!(!a.is_host() && !a.is_client() && !d.exists());
+    assert_eq!(titles(ea), ["Private"]);
+
+    let (eb, b) = program("Hearth", CORNER_BOTTOM_RIGHT, &d);
+    let (ec, c) = program("Suzuri", CORNER_BOTTOM_RIGHT, &d);
+    b.post(sticky("Host"));
+    c.post(sticky("Guest"));
+    assert!(soon(|| eb.notes().len() == 2), "{:?}", titles(eb));
+    c.configure(own("Suzuri"));
+    assert!(!c.is_client() && !c.is_host());
+    assert_eq!(titles(ec), ["Guest"], "it draws its card itself now");
+    assert!(soon(|| titles(eb) == ["Host"]), "{:?}", titles(eb));
+}
+
+/// New words reach a card in another program's stack too.
+#[test]
+fn an_update_reaches_the_shared_stack() {
+    let d = dir("update");
+    let (ea, a) = program("Hearth", CORNER_BOTTOM_RIGHT, &d);
+    let (_, b) = program("Suzuri", CORNER_BOTTOM_RIGHT, &d);
+    a.post(sticky("Host"));
+    let n = |t: &str| Note {
+        id: "x".into(),
+        ..sticky(t)
+    };
+    b.update(n("Nobody there"));
+    b.post(n("One"));
+    assert!(soon(|| titles(ea) == ["Host", "One"]), "{:?}", titles(ea));
+    b.update(n("Two"));
+    assert!(soon(|| titles(ea) == ["Host", "Two"]), "{:?}", titles(ea));
+}

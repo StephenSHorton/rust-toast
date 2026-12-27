@@ -7,11 +7,11 @@ use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use toast::engine::{CLEAR_KEY, Engine, Look, Mouse, Surface, Wheel};
+use toast::engine::{Area, CLEAR_KEY, Engine, Glide, Look, Measured, Mouse, Surface, Wheel};
 use toast::layout::{CARD_GAP_DIP, CARD_MARGIN_DIP, CARD_WIDTH_DIP, CLEAR_H_DIP, Part, Rect, px};
 use toast::note::{FADE_OUT, FULL_ALPHA};
 use toast::{
-    Action, CORNER_BOTTOM_RIGHT, CORNER_TOP_RIGHT, Config, DARK, Kind, LIGHT, Motion, Note,
+    Action, CORNER_BOTTOM_RIGHT, CORNER_TOP_RIGHT, Config, DARK, Data, Kind, LIGHT, Motion, Note,
     Options, Scheme, hex,
 };
 
@@ -42,6 +42,11 @@ pub(crate) struct Rec {
     cursor: Option<(i32, i32)>,
     reduce: bool,
     hovered: bool,
+    /// Lays out, draws and moves the cards itself, as with a painter.
+    painter: bool,
+    glided: Vec<(u64, Glide)>,
+    draws: u32,
+    alphas: u32,
 }
 
 impl Rec {
@@ -101,6 +106,7 @@ impl Surface for Rec {
         true
     }
     fn draw(&mut self, look: &Look) {
+        self.draws += 1;
         self.wins.get_mut(&look.key).unwrap().look = Some(look.clone());
     }
     fn place(&mut self, key: u64, x: i32, y: i32, w: i32, h: i32) {
@@ -112,7 +118,38 @@ impl Surface for Rec {
         }
         self.stacked = keys.to_vec();
     }
+    fn measure(&mut self, look: &Look) -> Option<Measured> {
+        self.painter.then(|| Measured {
+            w: 90,
+            h: if look.clear.is_some() {
+                30
+            } else {
+                100 + 40 * i32::from(!look.labels.is_empty())
+            },
+            close: Rect {
+                l: look.w - 30,
+                t: 0,
+                r: look.w,
+                b: 30,
+            },
+            buttons: (0..look.labels.len() as i32)
+                .map(|i| Rect {
+                    l: 60 * i,
+                    t: 100,
+                    r: 60 * i + 50,
+                    b: 140,
+                })
+                .collect(),
+        })
+    }
+    fn glides(&self) -> bool {
+        self.painter
+    }
+    fn glide(&mut self, key: u64, g: &Glide) {
+        self.glided.push((key, *g));
+    }
     fn alpha(&mut self, key: u64, a: u8) {
+        self.alphas += 1;
         self.wins.get_mut(&key).unwrap().alpha = a;
     }
     fn show(&mut self, key: u64) {
@@ -2110,4 +2147,207 @@ fn a_card_with_its_own_accent_draws_its_stripe_icon_and_first_button_in_it() {
     assert_eq!(p.primary, hex("#7c3aed"));
     assert_eq!(p.on_primary, LIGHT.resolved().background, "white on violet");
     assert_eq!(by_title(&s, "Plain").palette, LIGHT.resolved());
+}
+
+/// A stack in a place of the program's own choosing, and off the screen for
+/// a while.
+#[test]
+fn the_stack_goes_where_the_program_says() {
+    let e = engine();
+    let mut s = Rec::new(1.0);
+    let t0 = Instant::now();
+    let area = Rect {
+        l: 2000,
+        t: 100,
+        r: 3000,
+        b: 900,
+    };
+    assert!(e.set_area(Area::At(area, 2.0)));
+    assert!(!e.set_area(Area::At(area, 2.0)), "the same again");
+    e.set_options(Options {
+        corner: CORNER_BOTTOM_RIGHT.into(),
+        ..Options::default()
+    });
+    e.post(note("Here"), t0);
+    e.sync(&mut s, t0);
+    e.frame(&mut s, t0 + SETTLE);
+    let k = e.keys()[0];
+    let (x, y, w, h) = s.wins[&k].pos;
+    assert_eq!(w, px(CARD_WIDTH_DIP, 2.0));
+    assert_eq!((x + w, y + h), (3000 - 40, 900 - 40));
+    assert!(s.work_calls.is_empty(), "no screen was asked for");
+
+    // Hidden: no window, but the card lives on and its time runs.
+    e.set_area(Area::Hidden);
+    e.sync(&mut s, t0 + SETTLE);
+    assert!(s.wins.is_empty(), "gone at once");
+    assert!(e.keys().is_empty() && !e.visible());
+    assert_eq!(e.notes().len(), 1);
+    assert!(s.timer && !s.frames);
+    e.set_area(Area::At(area, 1.0));
+    e.sync(&mut s, t0 + SETTLE);
+    assert_eq!(e.keys(), vec![k], "the same card again");
+    e.set_area(Area::Hidden);
+    let late = t0 + Duration::from_secs(5);
+    e.tick(late);
+    e.tick(late + FADE_OUT);
+    e.sync(&mut s, late + FADE_OUT);
+    assert!(e.notes().is_empty() && !s.timer);
+
+    e.set_area(Area::Active);
+    e.post(note("Back"), late);
+    e.sync(&mut s, late);
+    assert_eq!(s.work_calls, vec![true]);
+}
+
+/// New words on a card that is up change nothing about its time.
+#[test]
+fn an_update_keeps_the_time() {
+    let e = engine();
+    let mut s = Rec::new(1.0);
+    let t0 = Instant::now();
+    let n = |title: &str| Note {
+        id: "a".into(),
+        expire: ms(1000),
+        ..note(title)
+    };
+    assert!(!e.update(n("Nobody there")));
+    e.post(n("One"), t0);
+    e.sync(&mut s, t0);
+    let k = e.keys()[0];
+    assert!(e.update(n("Two")));
+    e.sync(&mut s, t0 + ms(900));
+    assert_eq!(s.wins[&k].look.as_ref().unwrap().title, "Two");
+    e.tick(t0 + ms(1000));
+    e.tick(t0 + ms(1000) + FADE_OUT);
+    assert!(e.notes().is_empty(), "a second after the post");
+    assert!(!e.update(n("Three")), "too late");
+}
+
+#[test]
+fn the_config_sizes_the_stack_and_counts_the_buttons() {
+    let e = engine();
+    let c = Config {
+        width: 400.0,
+        gap: 4.0,
+        margin: 10.0,
+        max_actions: 3,
+        ..Config::default()
+    };
+    e.configure(c.clone());
+    let mut s = Rec::new(1.0);
+    let t0 = Instant::now();
+    let actions = |n: usize| (0..n).map(|i| Action::close(format!("B{i}"))).collect();
+    e.post(note("Older"), t0);
+    e.post(
+        Note {
+            actions: actions(4),
+            ..note("Newer")
+        },
+        t0,
+    );
+    e.sync(&mut s, t0);
+    let ks = e.keys();
+    let (a, b) = (e.slot(ks[0]).unwrap().0, e.slot(ks[1]).unwrap().0);
+    assert_eq!((a.r - a.l, a.r, a.t), (400, 1910, 10));
+    assert_eq!(b.t, a.b + 4);
+    assert_eq!(e.look(ks[1]).unwrap().labels, ["B0", "B1", "B2"]);
+    let odd = Config {
+        width: f64::NAN,
+        gap: -3.0,
+        margin: 1e9,
+        ..c
+    }
+    .normalized();
+    assert_eq!(
+        (odd.width, odd.gap, odd.margin),
+        (CARD_WIDTH_DIP, 0.0, 200.0)
+    );
+}
+
+/// A program that draws its cards itself is told what and where, and only
+/// when that changes.
+#[test]
+fn a_painter_plays_the_motion_itself() {
+    let e = engine();
+    let mut s = Rec::new(1.0);
+    s.painter = true;
+    let t0 = Instant::now();
+    let data = Data::new(7u8);
+    e.post(
+        Note {
+            data: Some(data.clone()),
+            actions: vec![Action::close("Yes"), Action::close("No")],
+            ..note("One")
+        },
+        t0,
+    );
+    e.sync(&mut s, t0);
+    let k = e.keys()[0];
+    let look = s.wins[&k].look.clone().unwrap();
+    assert_eq!((look.w, look.h), (px(CARD_WIDTH_DIP, 1.0), 140));
+    assert_eq!(look.buttons.len(), 2);
+    assert_eq!(look.data.as_ref().and_then(|d| d.get::<u8>()), Some(&7));
+    assert_eq!(look.data, Some(data));
+    // Its window waits at the end of the way; the way is the painter's.
+    let slot = e.slot(k).unwrap().0;
+    assert_eq!(s.wins[&k].pos, (slot.l, slot.t, look.w, look.h));
+    let (gk, g) = s.glided[0];
+    assert_eq!((gk, g.to.rect(), g.from.o, g.to.o), (k, slot, 0.0, 1.0));
+    assert!(g.from.x > g.to.x && !g.dur.is_zero());
+    for i in 1..60 {
+        e.frame(&mut s, t0 + ms(16 * i));
+    }
+    assert_eq!((s.glided.len(), s.draws, s.alphas), (1, 1, 0));
+    assert!(!s.frames, "at rest");
+
+    // The pointer moving about on one part draws once.
+    let t = t0 + SETTLE;
+    for x in 20..30 {
+        e.mouse(&mut s, k, Mouse::Move, x, 20, t);
+    }
+    assert_eq!(s.draws, 2);
+    e.mouse(&mut s, k, Mouse::Move, 10, 120, t);
+    assert_eq!(s.wins[&k].look.as_ref().unwrap().hot, Part::Button(0));
+    assert_eq!(s.draws, 3);
+
+    // A drag has it at the pointer, without a way of its own.
+    e.mouse(&mut s, k, Mouse::Down, 20, 20, t);
+    e.mouse(&mut s, k, Mouse::Move, 60, 20, t);
+    let g = s.glided.last().unwrap().1;
+    assert!(g.dur.is_zero() && g.fade.is_zero());
+    assert_eq!(g.to.x, slot.l as f64 + 40.0);
+    assert_eq!(s.wins[&k].pos.0, slot.l + 40);
+    e.mouse(&mut s, k, Mouse::Cancel, 0, 0, t);
+
+    // Asked to, the engine tells everything again.
+    let (draws, glides) = (s.draws, s.glided.len());
+    e.refresh();
+    e.sync(&mut s, t + SETTLE);
+    assert_eq!((s.draws, s.glided.len()), (draws + 1, glides + 1));
+
+    // On its way out the window stays, dead, and then goes.
+    assert!(e.click(k, Part::Close));
+    let at = s.wins[&k].pos;
+    e.sync(&mut s, t + SETTLE);
+    assert_eq!(s.wins[&k].pos, at);
+    assert_eq!(s.glided.last().unwrap().1.to.o, 0.0);
+    e.frame(&mut s, t + SETTLE + SETTLE);
+    assert_eq!(s.destroyed, vec![k]);
+}
+
+#[test]
+fn a_painter_s_cards_jump_without_motion() {
+    let e = engine();
+    let mut s = Rec::new(1.0);
+    s.painter = true;
+    s.reduce = true;
+    let t0 = Instant::now();
+    e.post(note("One"), t0);
+    e.sync(&mut s, t0);
+    let g = s.glided[0].1;
+    assert_eq!(
+        (g.from, g.dur, g.fade),
+        (g.to, Duration::ZERO, Duration::ZERO)
+    );
 }

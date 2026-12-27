@@ -30,12 +30,11 @@ use std::time::{Duration, Instant};
 
 use crate::config::{CardAccent, Config, Ease, Kind, Motion, Palette};
 use crate::layout::{
-    CARD_GAP_DIP, CARD_MARGIN_DIP, CARD_WIDTH_DIP, CLEAR_H_DIP, CLEAR_LABEL, MAX_BODY_LINES, Part,
-    Pose, Rect, SHOWN_Z, StackSpec, TEXT_LEFT_DIP, TEXT_RIGHT_DIP, arrange, bounds, button_rects,
-    card_height_dip, clear_count_text, clear_parts, close_rect, ease, hit_part, is_left, is_top,
-    px, thumb_rect, thumb_size_dip,
+    CLEAR_H_DIP, CLEAR_LABEL, MAX_BODY_LINES, Part, Pose, Rect, SHOWN_Z, StackSpec, TEXT_LEFT_DIP,
+    TEXT_RIGHT_DIP, arrange, bounds, button_rects, card_height_dip, clear_count_text, clear_parts,
+    close_rect, ease, hit_part, is_left, is_top, px, thumb_rect, thumb_size_dip,
 };
-use crate::note::{Callback, Card, FULL_ALPHA, Image, Note, Options, Stack, clean};
+use crate::note::{Callback, Card, Data, FULL_ALPHA, Image, Note, Options, Stack, clean, clean_to};
 use crate::sound::{Sound, sound_for};
 
 /// What a window shows: everything a platform needs to draw a card.
@@ -83,6 +82,72 @@ pub struct Look {
     /// This window is the "Clear all" button ([`CLEAR_KEY`]), not a card:
     /// draw it instead, in the card's palette, radius and glass.
     pub clear: Option<Clear>,
+    /// The note's own [`Note::data`], for a [`Painter`].
+    pub data: Option<Data>,
+}
+
+/// Where the stack goes ([`crate::set_area`]).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Area {
+    /// The work area of the screen the person is on.
+    #[default]
+    Active,
+    /// This rectangle (px, top-down) at this scale, in place of a screen's
+    /// work area. The stack follows when it changes.
+    At(Rect, f64),
+    /// Nowhere for now: the cards keep their place and their time in the
+    /// model, but no window is up. Those still alive come back with the
+    /// next area.
+    Hidden,
+}
+
+/// A card's size and the places of its parts (px, in the window), from a
+/// program that draws its cards itself ([`Painter::measure`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Measured {
+    /// The width of the "Clear all" button; a card's own is
+    /// [`Config::width`] whatever this says.
+    pub w: i32,
+    pub h: i32,
+    pub close: Rect,
+    /// One per label.
+    pub buttons: Vec<Rect>,
+}
+
+/// A card's way from one pose to another, for a surface or painter that
+/// plays it itself. Both poses are px on the screen: position and size
+/// take `dur` on `ease`, opacity takes `fade` on `fade_ease` (cubic-bezier
+/// control points). With both zero it is simply there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Glide {
+    pub from: Pose,
+    pub to: Pose,
+    pub dur: Duration,
+    pub fade: Duration,
+    pub ease: Ease,
+    pub fade_ease: Ease,
+}
+
+/// Draws the cards in place of the library ([`crate::set_painter`]), which
+/// keeps the stack, its motion's plan, the time, and the mouse: every card
+/// has an invisible window of its own that takes the clicks and never the
+/// focus. All of it is called on the card thread while the engine is
+/// locked, so none of it may call back into this crate; hand the work to
+/// another thread if it needs one.
+pub trait Painter {
+    /// The size of a card (or of the "Clear all" button, when `look.clear`
+    /// is set) with these words, at `look.scale`.
+    fn measure(&mut self, look: &Look) -> Measured;
+    /// The card's content or state changed. It is always at its full size
+    /// (`look.w` x `look.h`), whatever the poses do with it.
+    fn draw(&mut self, look: &Look);
+    /// Take the card there. A pose narrower than the card is the card
+    /// scaled down; in a deck its height is cut to the front card's.
+    fn glide(&mut self, key: u64, g: &Glide);
+    /// The cards from the back to the front.
+    fn restack(&mut self, keys: &[u64]);
+    /// The card is gone.
+    fn remove(&mut self, key: u64);
 }
 
 /// The "Clear all · N" button's content: how many cards it clears and
@@ -164,6 +229,20 @@ pub trait Surface {
     /// without taking clicks. Called once per such post, after the card is
     /// placed. The platform skips it while the OS asks for reduced motion.
     fn confetti(&mut self, _card: Rect, _work: Rect) {}
+    /// The size of a card and its parts, from whoever draws it: `look`
+    /// has its words, scale and width (or is the "Clear all" button).
+    /// `None`, the default, lets the engine lay it out.
+    fn measure(&mut self, _look: &Look) -> Option<Measured> {
+        None
+    }
+    /// The surface plays each card's motion itself ([`Surface::glide`]):
+    /// the engine then draws a card only at its full size, places its
+    /// window once per move, where it will end up, and never calls
+    /// [`Surface::alpha`].
+    fn glides(&self) -> bool {
+        false
+    }
+    fn glide(&mut self, _key: u64, _g: &Glide) {}
     /// Whether the OS is in dark mode now (asked only while the config's
     /// scheme is [`crate::config::Scheme::System`]). The platform syncs
     /// again when it flips.
@@ -215,6 +294,7 @@ struct Shared {
     stack: Stack,
     reloc: Reloc,
     raise: bool,
+    area: Area,
     cfg: Config,
     /// Bumped by every configure: cards made under an older one restyle.
     cfg_rev: u64,
@@ -229,7 +309,7 @@ struct Shared {
 const LINEAR: Ease = [0.0, 0.0, 1.0, 1.0];
 
 /// A card's way from one pose to another.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Anim {
     from: Pose,
     to: Pose,
@@ -313,6 +393,7 @@ struct CardWin {
     labels: Vec<String>,
     clickable: bool,
     image: Option<Image>,
+    data: Option<Data>,
     thumb: Rect,
     lines: usize,
     /// The card's own size, px.
@@ -353,6 +434,8 @@ struct CardWin {
     alpha: u8,
     drawn: Option<(i32, i32, bool)>,
     placed: bool,
+    /// The timeline last handed to a surface that plays them itself.
+    sent: Option<Anim>,
 }
 
 /// Which way a drag went, decided once in its first [`Motion::lock`].
@@ -474,6 +557,7 @@ impl Engine {
                 stack,
                 reloc: Reloc::None,
                 raise: false,
+                area: Area::Active,
                 cfg: cfg.clone(),
                 cfg_rev: 0,
                 opts: Options::default(),
@@ -559,7 +643,9 @@ impl Engine {
         if !o.enabled {
             return none;
         }
-        let Some(n) = clean(n) else { return none };
+        let Some(n) = clean_to(n, s.cfg.max_actions) else {
+            return none;
+        };
         if s.stack.cards.is_empty() {
             s.reloc = Reloc::Active; // a new stack goes where the person is looking
         } else if s.reloc < Reloc::Rehome {
@@ -574,6 +660,31 @@ impl Engine {
         }
         s.raise = true;
         Posted { shown: true, sound }
+    }
+
+    /// Gives the card with n's id new content: no sound, its time goes on.
+    /// True when one was up (sync).
+    pub fn update(&self, n: Note) -> bool {
+        let mut s = lock(&self.shared);
+        let max = s.cfg.max_actions;
+        clean_to(n, max).is_some_and(|n| s.stack.update(n))
+    }
+
+    /// Where the stack goes from now on; true when that changed (sync).
+    pub fn set_area(&self, a: Area) -> bool {
+        let mut s = lock(&self.shared);
+        if s.area == a {
+            return false;
+        }
+        s.area = a;
+        s.reloc = Reloc::Active;
+        true
+    }
+
+    /// Everything on screen is measured, drawn and placed again at the next
+    /// sync, as after a change of the look.
+    pub fn refresh(&self) {
+        lock(&self.shared).cfg_rev += 1;
     }
 
     /// Removes the card with id without running its callbacks; true when one
@@ -749,6 +860,7 @@ impl Engine {
             title: String,
             body: String,
             image: Option<Image>,
+            data: Option<Data>,
             kind: Kind,
             accent: Option<CardAccent>,
             labels: Vec<String>,
@@ -757,7 +869,7 @@ impl Engine {
             style: Option<Arc<Config>>,
         }
         let mut timed = false;
-        let (views, reloc, up, corner, cfg, cfg_rev, bursts) = {
+        let (mut views, reloc, up, corner, cfg, cfg_rev, bursts, area) = {
             let mut s = lock(&self.shared);
             let views: Vec<View> = s
                 .stack
@@ -773,6 +885,7 @@ impl Engine {
                         title: c.note.title.clone(),
                         body: c.note.body.clone(),
                         image: c.note.image.clone(),
+                        data: c.note.data.clone(),
                         kind: c.note.kind,
                         accent: c.note.accent,
                         labels: c.note.actions.iter().map(|a| a.label.clone()).collect(),
@@ -790,23 +903,33 @@ impl Engine {
                 s.cfg.clone(),
                 s.cfg_rev,
                 std::mem::take(&mut s.confetti),
+                s.area,
             );
-            s.reloc = Reloc::None;
+            if s.area != Area::Hidden {
+                s.reloc = Reloc::None;
+            }
             s.raise = false;
             out
         };
 
         let mut guard = lock(&self.ui);
         let ui = &mut *guard;
-        if reloc != Reloc::None && !views.is_empty() {
-            let (w, sc) = surf.work_area(reloc == Reloc::Active, ui.work);
-            ui.work = w;
-            ui.scale = sc;
+        match area {
+            // To the windows it is as if there were no cards.
+            Area::Hidden => views.clear(),
+            Area::At(w, sc) => (ui.work, ui.scale) = (w, sc),
+            Area::Active if reloc != Reloc::None && !views.is_empty() => {
+                (ui.work, ui.scale) = surf.work_area(reloc == Reloc::Active, ui.work);
+            }
+            Area::Active => {}
         }
         let sc = ui.scale;
         ui.reduce = surf.reduce_motion();
         ui.corner = corner;
         ui.motion = cfg.motion.clone();
+        if area == Area::Hidden {
+            ui.motion.duration = Duration::ZERO; // out of the way at once
+        }
         let os_dark = (cfg.scheme == crate::config::Scheme::System
             || views.iter().any(|v| {
                 v.style
@@ -863,12 +986,14 @@ impl Engine {
                 cw.labels = v.labels;
                 cw.clickable = v.clickable;
                 cw.image = v.image;
-                measure(&mut cw, surf);
+                cw.data = v.data;
+                cw.drawn = None; // drawn when it is next placed
+                cw.sent = None;
+                measure(&mut cw, cfg.width, surf);
                 if fresh && !surf.create(cw.key, &cw.cfg, cw.w, cw.h) {
                     continue;
                 }
                 cw.hovered = hover_key == cw.key;
-                cw.drawn = None; // drawn when it is next placed
             }
             cw.in_model = true;
             if v.closing {
@@ -988,6 +1113,7 @@ impl Engine {
         }
         let (sx, sy) = (cw.rect.l + x, cw.rect.t + y);
         let (folded, w, h) = (cw.folded, cw.w, cw.h);
+        let was = (cw.hovered, cw.hot);
         let dragging = ui.drag.is_some_and(|d| d.key == key);
         let mut new_hover = ui.hover_key;
         let mut click = None;
@@ -1131,6 +1257,9 @@ impl Engine {
             let hovered = new_hover == key;
             let redraw = cw.hovered != hovered || ev == Mouse::Move || ev == Mouse::Leave;
             cw.hovered = hovered;
+            // One whose content doesn't move with the window has nothing
+            // new to draw while the pointer stays on the same part.
+            let redraw = redraw && (!surf.glides() || was != (cw.hovered, cw.hot));
             if redraw && cw.drawn.is_some() {
                 surf.draw(&look(cw));
             }
@@ -1164,6 +1293,7 @@ impl Engine {
         }
         let (sx, sy) = (cw.rect.l + x, cw.rect.t + y);
         let inside = x >= 0 && y >= 0 && x < cw.rect.r - cw.rect.l && y < cw.rect.b - cw.rect.t;
+        let was = (cw.hovered, cw.hot);
         let mut hover = ui.hover_key;
         let mut fire = false;
         match ev {
@@ -1216,6 +1346,7 @@ impl Engine {
             let hovered = hover == CLEAR_KEY;
             let redraw = cw.hovered != hovered || ev == Mouse::Move || ev == Mouse::Leave;
             cw.hovered = hovered;
+            let redraw = redraw && (!surf.glides() || was != (cw.hovered, cw.hot));
             if redraw && cw.drawn.is_some() {
                 surf.draw(&look(cw));
             }
@@ -1292,9 +1423,9 @@ impl Ui {
         let spec = StackSpec {
             work: self.work,
             corner: &self.corner,
-            w: px(CARD_WIDTH_DIP, sc),
-            gap: px(CARD_GAP_DIP, sc),
-            margin: px(CARD_MARGIN_DIP, sc),
+            w: px(self.cfg.width, sc),
+            gap: px(self.cfg.gap, sc),
+            margin: px(self.cfg.margin, sc),
             shown: m.shown,
             peek: px(m.peek, sc),
             depth: m.peek_depth,
@@ -1350,6 +1481,7 @@ impl Ui {
     /// the frame timer while anything moves or the stack is open.
     fn apply(&mut self, surf: &mut dyn Surface, now: Instant) {
         self.sync_clear(surf, now);
+        let glides = surf.glides();
         let mut moving = false;
         let mut dead = vec![];
         for cw in self.wins.values_mut() {
@@ -1364,7 +1496,7 @@ impl Ui {
                     dead.push(cw.key);
                 }
                 // Still in the model (fading out there): wait for it, gone.
-                if cw.placed && cw.alpha != 0 {
+                if cw.placed && cw.alpha != 0 && !glides {
                     cw.alpha = 0;
                     surf.alpha(cw.key, 0);
                 }
@@ -1372,6 +1504,44 @@ impl Ui {
             }
             if !done {
                 moving = true;
+            }
+            if glides {
+                if cw.drawn != Some((cw.w, cw.h, cw.folded)) {
+                    cw.drawn = Some((cw.w, cw.h, cw.folded));
+                    surf.draw(&look(cw));
+                }
+                // The window waits where the card will be. One on its way
+                // out takes no clicks and stays where it was.
+                let r = cw.anim.to.rect();
+                if !cw.placed || (r != cw.rect && !cw.ghost) {
+                    surf.place(cw.key, r.l, r.t, r.r - r.l, r.b - r.t);
+                    cw.rect = r;
+                }
+                if cw.sent != Some(cw.anim) {
+                    cw.sent = Some(cw.anim);
+                    let (dur, fade) = if self.reduce {
+                        (Duration::ZERO, Duration::ZERO)
+                    } else {
+                        (cw.anim.dur, cw.anim.fade)
+                    };
+                    surf.glide(
+                        cw.key,
+                        &Glide {
+                            from: p,
+                            to: cw.anim.to,
+                            dur,
+                            fade,
+                            ease: cw.anim.ease,
+                            fade_ease: cw.anim.fade_ease,
+                        },
+                    );
+                }
+                if !cw.placed {
+                    cw.placed = true;
+                    surf.show(cw.key);
+                    self.restack = true;
+                }
+                continue;
             }
             let r = p.rect();
             let (w, h) = (r.r - r.l, r.b - r.t);
@@ -1472,11 +1642,12 @@ impl Ui {
             cw.cfg = self.cfg.clone();
             cw.cfg_rev = cfg_rev;
             cw.dark = dark;
-            cw.drawn = None;
+            cw.scale = 0.0; // measured again below
         }
         if cw.clear.map(|c| c.count) != Some(n) || cw.scale != sc {
-            measure_clear(cw, n, sc, surf);
             cw.drawn = None;
+            cw.sent = None;
+            measure_clear(cw, n, sc, surf);
         }
         // At the corner's side of its row.
         let x = if is_left(&self.corner) {
@@ -1650,6 +1821,7 @@ fn new_win(key: u64, cfg: &Config, cfg_rev: u64, dark: bool, now: Instant) -> Ca
         labels: vec![],
         clickable: false,
         image: None,
+        data: None,
         thumb: Rect::default(),
         lines: 0,
         w: 0,
@@ -1675,6 +1847,7 @@ fn new_win(key: u64, cfg: &Config, cfg_rev: u64, dark: bool, now: Instant) -> Ca
         alpha: 0,
         drawn: None,
         placed: false,
+        sent: None,
     }
 }
 
@@ -1764,6 +1937,7 @@ fn look(cw: &CardWin) -> Look {
             count_at: sr(c.count_at),
             x: sr(c.x),
         }),
+        data: cw.data.clone(),
     }
 }
 
@@ -1772,6 +1946,22 @@ fn look(cw: &CardWin) -> Look {
 fn measure_clear(cw: &mut CardWin, n: usize, sc: f64, surf: &mut dyn Surface) {
     // A failed measure still leaves a button about the right size.
     let guess = |s: &str| (s.chars().count() as f64 * 7.0 * sc).round() as i32;
+    cw.scale = sc;
+    cw.radius = px(cw.cfg.corner_radius, sc);
+    cw.title = CLEAR_LABEL.into();
+    cw.body = clear_count_text(n);
+    cw.clickable = true;
+    let none = Rect::default();
+    cw.clear = Some(Clear {
+        count: n,
+        label: none,
+        count_at: none,
+        x: none,
+    });
+    if let Some(m) = surf.measure(&look(cw)) {
+        (cw.w, cw.h) = (m.w.max(1), m.h.max(1));
+        return;
+    }
     let count = clear_count_text(n);
     let lw = surf
         .label_width(CLEAR_LABEL, sc)
@@ -1780,13 +1970,8 @@ fn measure_clear(cw: &mut CardWin, n: usize, sc: f64, surf: &mut dyn Surface) {
         .label_width(&count, sc)
         .unwrap_or_else(|| guess(&count));
     let ([label, count_at, x], w, h) = clear_parts(lw, cwid, sc);
-    cw.scale = sc;
     cw.w = w;
     cw.h = h;
-    cw.radius = px(cw.cfg.corner_radius, sc);
-    cw.title = CLEAR_LABEL.into();
-    cw.body = count;
-    cw.clickable = true;
     cw.clear = Some(Clear {
         count: n,
         label,
@@ -1797,12 +1982,19 @@ fn measure_clear(cw: &mut CardWin, n: usize, sc: f64, surf: &mut dyn Surface) {
 
 /// Sizes cw for its content at its scale: body lines (measured with the
 /// real font, so it tracks DPI), height, the x and the buttons. Past two
-/// lines the body is ellipsized: a card is a glance, not a paragraph.
-fn measure(cw: &mut CardWin, surf: &mut dyn Surface) {
+/// lines the body is ellipsized: a card is a glance, not a paragraph. A
+/// surface that lays its cards out itself says all that instead.
+fn measure(cw: &mut CardWin, width: f64, surf: &mut dyn Surface) {
     let sc = cw.scale;
-    cw.w = px(CARD_WIDTH_DIP, sc);
+    cw.w = px(width, sc);
     cw.radius = px(cw.cfg.corner_radius, sc);
     cw.lines = 0;
+    if let Some(m) = surf.measure(&look(cw)) {
+        cw.h = m.h.max(1);
+        cw.close = m.close;
+        cw.buttons = m.buttons;
+        return;
+    }
     if !cw.body.is_empty() {
         let width = cw.w - px(TEXT_LEFT_DIP, sc) - px(TEXT_RIGHT_DIP, sc);
         cw.lines = surf

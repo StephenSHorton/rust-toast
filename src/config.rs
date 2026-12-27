@@ -340,6 +340,19 @@ pub struct Config {
     /// [`crate::dismiss_all`] does. When it appears or moves under a still
     /// pointer it takes no click until the pointer moves. On by default.
     pub clear_all: bool,
+    /// Join the stack every program using rust-toast shares in a corner
+    /// ([`crate::share`]). Off, this program's cards stay in a stack of
+    /// their own and nothing of them leaves the process. On by default.
+    pub share: bool,
+    /// The most buttons a card keeps; the rest of a note's actions are
+    /// dropped. 2 by default, which is what the library's own drawing has
+    /// room for with ordinary labels.
+    pub max_actions: usize,
+    /// A card's width, the gap between cards and their distance from the
+    /// work area's edges, in dip.
+    pub width: f64,
+    pub gap: f64,
+    pub margin: f64,
     /// How the stack folds, opens and moves ([`Motion::default`] is the
     /// designed feel).
     pub motion: Motion,
@@ -360,6 +373,11 @@ impl Default for Config {
             capture_exclude: true,
             stripe: true,
             clear_all: true,
+            share: true,
+            max_actions: crate::note::MAX_ACTIONS,
+            width: crate::layout::CARD_WIDTH_DIP,
+            gap: crate::layout::CARD_GAP_DIP,
+            margin: crate::layout::CARD_MARGIN_DIP,
             motion: Motion::default(),
         }
     }
@@ -391,6 +409,11 @@ impl Config {
         if !(self.glass > 0.0 && self.glass < 1.0) {
             self.glass = 1.0;
         }
+        let size =
+            |v: f64, min: f64, max: f64, or: f64| if v.is_nan() { or } else { v.clamp(min, max) };
+        self.width = size(self.width, 160.0, 1000.0, crate::layout::CARD_WIDTH_DIP);
+        self.gap = size(self.gap, 0.0, 100.0, crate::layout::CARD_GAP_DIP);
+        self.margin = size(self.margin, 0.0, 200.0, crate::layout::CARD_MARGIN_DIP);
         self.motion = self.motion.normalized();
         self
     }
