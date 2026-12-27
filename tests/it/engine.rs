@@ -420,6 +420,31 @@ fn press_dragged_off_is_no_click_and_right_click_dismisses() {
 }
 
 #[test]
+fn a_right_click_does_nothing_when_it_is_switched_off() {
+    let e = engine();
+    e.configure(Config {
+        right_click_dismisses: false,
+        ..e.config()
+    });
+    let mut s = Rec::new(1.0);
+    let t0 = Instant::now();
+    e.post(
+        Note {
+            sticky: true,
+            ..note("x")
+        },
+        t0,
+    );
+    e.sync(&mut s, t0);
+    let t = t0 + SETTLE;
+    e.frame(&mut s, t);
+    let k = e.keys()[0];
+    assert!(!e.mouse(&mut s, k, Mouse::RightUp, 5, 5, t));
+    assert_eq!(e.keys(), [k], "the card stays");
+    assert!(Config::default().right_click_dismisses, "on by default");
+}
+
+#[test]
 fn hover_pauses_expiry_and_leave_restarts_it() {
     let e = engine();
     let mut s = Rec::new(1.0);

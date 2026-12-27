@@ -275,7 +275,8 @@ pub enum Mouse {
     Leave,
     Down,
     Up,
-    /// A right click (or a Control-click on the Mac) dismisses.
+    /// A right click (or a Control-click on the Mac) dismisses, unless
+    /// [`Config::right_click_dismisses`] is off.
     RightUp,
     /// The press was cut off (the capture was taken away): no click, the
     /// card goes back to its place.
@@ -1238,7 +1239,7 @@ impl Engine {
                 }
             }
             Mouse::RightUp => {
-                if !folded {
+                if !folded && ui.cfg.right_click_dismisses {
                     click = Some(Part::Close);
                 }
             }

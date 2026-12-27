@@ -62,6 +62,8 @@ toast::post(Note {
 - `Config::clear_all` (on by default) shows a **Clear all · N** button past
   the newest card while the stack is hovered open with two or more cards;
   clicking it calls `toast::dismiss_all()`. Off, there is no button.
+- `Config::right_click_dismisses` (on by default) dismisses a card on a right
+  click. Off, a right click does nothing.
 - `Config::motion` (`toast::Motion`) tunes the stack: past three cards the
   older ones fold into a deck in the corner, hovering opens it, a sideways
   drag throws a card away, and everything animates (see [Motion](#motion)).

@@ -340,6 +340,9 @@ pub struct Config {
     /// [`crate::dismiss_all`] does. When it appears or moves under a still
     /// pointer it takes no click until the pointer moves. On by default.
     pub clear_all: bool,
+    /// Dismiss a card on a right click (a Control-click on the Mac). Off, a
+    /// right click does nothing. On by default.
+    pub right_click_dismisses: bool,
     /// Join the stack every program using rust-toast shares in a corner
     /// ([`crate::share`]). Off, this program's cards stay in a stack of
     /// their own and nothing of them leaves the process. On by default.
@@ -373,6 +376,7 @@ impl Default for Config {
             capture_exclude: true,
             stripe: true,
             clear_all: true,
+            right_click_dismisses: true,
             share: true,
             max_actions: crate::note::MAX_ACTIONS,
             width: crate::layout::CARD_WIDTH_DIP,
