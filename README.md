@@ -87,7 +87,12 @@ It exits when its stdin closes, so it never outlives the app.
 cargo build --release --features cli
 (echo '{"cmd":"post","title":"Hello","kind":"success"}'; sleep 4) | target/release/rust-toast serve
 rust-toast --title "Backup finished" --kind success   # one card from a script
+some-command | rust-toast --title "Build failed" --kind error --body -   # its text from a pipe
 ```
+
+`--body -` reads the card's text from standard input until it ends. The
+first 64 KiB count and the rest is passed over. It can't go together with
+`--with-parent`, which needs standard input too.
 
 [PROTOCOL.md](PROTOCOL.md) is the protocol (versioned, with examples);
 [examples/node-client.mjs](examples/node-client.mjs) is a client in Node

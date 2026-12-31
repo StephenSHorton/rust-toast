@@ -317,6 +317,66 @@ fn a_bad_corner_is_a_bad_argument() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("--corner"));
 }
 
+/// Runs the program with input piped into its stdin.
+fn piped(args: &[&str], input: &[u8]) -> std::process::Output {
+    let mut child = bin()
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rust-toast");
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn an_empty_pipe_and_no_title_is_a_missing_title_and_body() {
+    let missing = bin().args(["--title", ""]).output().unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+    for input in ["", " \r\n\n"] {
+        let o = piped(&["--body", "-"], input.as_bytes());
+        assert_eq!(o.status.code(), Some(2), "{input:?}");
+        assert!(o.stdout.is_empty(), "no card, no event");
+        assert_eq!(o.stderr, missing.stderr, "{input:?}");
+    }
+}
+
+/// Stdin stays open here: a wrong argument is refused without reading it.
+#[test]
+fn a_piped_body_with_parent_is_a_bad_argument() {
+    let orders: [&[&str]; 2] = [
+        &["--title", "x", "--body", "-", "--with-parent"],
+        &["--with-parent", "--body", "-"],
+    ];
+    for args in orders {
+        let mut child = bin()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rust-toast");
+        let stdin = child.stdin.take();
+        let s = ends_within(&mut child, Duration::from_secs(10));
+        drop(stdin);
+        let o = child.wait_with_output().unwrap();
+        assert_eq!(s.code(), Some(2), "{args:?}");
+        assert!(o.stdout.is_empty(), "no card, no event");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            err.contains("--body - and --with-parent") && err.contains("both need stdin"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn the_help_names_the_piped_body() {
+    let o = bin().arg("--help").output().unwrap();
+    assert!(String::from_utf8_lossy(&o.stdout).contains("--body -  "));
+}
+
 /// Where there are no cards, one card can't be shown: exit 1 and one error.
 #[cfg(not(any(windows, target_os = "macos")))]
 #[test]
