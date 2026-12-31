@@ -16,7 +16,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ use toast::{CORNER_BOTTOM_LEFT, CORNER_BOTTOM_RIGHT, CORNER_TOP_LEFT, CORNER_TOP
 
 const USAGE: &str = "\
 usage: rust-toast serve
-       rust-toast --title TEXT [--body TEXT] [--kind info|success|warn|error]
+       rust-toast --title TEXT [--body TEXT|-] [--kind info|success|warn|error]
                   [--sticky] [--timeout SECONDS] [--silent]
                   [--action ID:LABEL]... [--thumbnail PATH]
                   [--corner top-right|bottom-right|top-left|bottom-left]
@@ -47,6 +47,8 @@ an action, click or dismiss event):
 
   --title TEXT       The card's title (or --body alone).
   --body TEXT        Up to two lines; longer text is ellipsized.
+  --body -           Reads the body from stdin until it ends (the first
+                     64 KiB count). Not with --with-parent.
   --kind KIND        info (default), success, warn or error.
   --sticky           Stays until clicked or dismissed.
   --timeout SECONDS  How long it stays (default: 3 s, 6 s for warn and
@@ -105,6 +107,33 @@ fn wants_help(args: &[String]) -> bool {
         }
     }
     false
+}
+
+/// How much of stdin `--body -` keeps, in bytes: a card shows two lines.
+const MAX_PIPED: usize = 64 * 1024;
+
+/// The body for `--body -`: r until it ends, without the white space at the
+/// end. Only the first [`MAX_PIPED`] bytes are kept; the rest is read and
+/// passed over, so that the program that writes it meets no closed pipe.
+/// Bytes that are not UTF-8 become replacement characters. When reading
+/// fails, what came before counts, and the error is given with it.
+fn read_body(mut r: impl Read) -> (String, io::Result<()>) {
+    let mut bytes = Vec::new();
+    let read = r.by_ref().take(MAX_PIPED as u64).read_to_end(&mut bytes);
+    let rest = read.and_then(|_| io::copy(&mut r, &mut io::sink()));
+    if matches!(rest, Ok(n) if n > 0) {
+        // The limit may have cut a character in two: leave its start out.
+        let cut = bytes.utf8_chunks().last().map_or(0, |c| {
+            let bad = c.invalid();
+            match std::str::from_utf8(bad) {
+                Err(e) if e.error_len().is_none() => bad.len(),
+                _ => 0,
+            }
+        });
+        bytes.truncate(bytes.len() - cut);
+    }
+    let body = String::from_utf8_lossy(&bytes).trim_end().to_string();
+    (body, rest.map(|_| ()))
 }
 
 fn parse_args(args: &[String]) -> Result<Option<Mode>, String> {
@@ -187,6 +216,17 @@ fn parse_args(args: &[String]) -> Result<Option<Mode>, String> {
             "--with-parent" => o.with_parent = true,
             _ => return Err(format!("unknown argument {a:?}")),
         }
+    }
+    // Only once every argument is known to be right: this waits for stdin.
+    if o.post.body == "-" {
+        if o.with_parent {
+            return Err("--body - and --with-parent can't go together: both need stdin".into());
+        }
+        let (body, read) = read_body(io::stdin().lock());
+        if let Err(e) = read {
+            eprintln!("rust-toast: reading stdin: {e}");
+        }
+        o.post.body = body;
     }
     if o.post.title.trim().is_empty() && o.post.body.trim().is_empty() {
         return Err("--title or --body is needed".into());
@@ -564,6 +604,69 @@ fn once(o: Once) {
     // process's view of it) alive until then.
     loop {
         std::thread::park();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(input: &[u8]) -> String {
+        let (body, read) = read_body(input);
+        read.unwrap();
+        body
+    }
+
+    #[test]
+    fn a_piped_body_loses_only_the_white_space_at_its_end() {
+        assert_eq!(body(b""), "");
+        assert_eq!(body(b" \r\n\t\n"), "");
+        assert_eq!(body(b"  one\r\ntwo \r\n\n"), "  one\r\ntwo");
+        assert_eq!(body("grün ✓\n".as_bytes()), "grün ✓");
+    }
+
+    #[test]
+    fn a_piped_body_that_is_not_utf8_is_shown_as_well_as_it_can_be() {
+        assert_eq!(body(b"gr\xfcn\n"), "gr\u{fffd}n");
+        assert_eq!(body(b"end \xe2\x9c"), "end \u{fffd}");
+    }
+
+    #[test]
+    fn a_piped_body_is_cut_at_the_limit_and_the_rest_is_read() {
+        let full = "x".repeat(MAX_PIPED);
+        assert_eq!(body(full.as_bytes()), full);
+        let long = "x".repeat(3 * MAX_PIPED);
+        let mut r = long.as_bytes();
+        let (b, read) = read_body(&mut r);
+        read.unwrap();
+        assert_eq!(b, full);
+        assert!(r.is_empty(), "{} bytes left in the pipe", r.len());
+    }
+
+    #[test]
+    fn the_limit_leaves_no_half_character() {
+        let start = "x".repeat(MAX_PIPED - 2);
+        assert_eq!(body(format!("{start}✓ more").as_bytes()), start);
+        // One that just fits stays, and so does a bad byte at the limit.
+        let start = "x".repeat(MAX_PIPED - 3);
+        let fits = format!("{start}✓");
+        assert_eq!(body(format!("{fits} more").as_bytes()), fits);
+        let mut bad = "x".repeat(MAX_PIPED - 1).into_bytes();
+        bad.extend(b"\xff more");
+        assert!(body(&bad).ends_with("x\u{fffd}"));
+    }
+
+    #[test]
+    fn what_came_before_a_failed_read_is_kept() {
+        struct Fails;
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("gone"))
+            }
+        }
+        let (body, read) = read_body(b"so far\n".chain(Fails));
+        assert_eq!(body, "so far");
+        assert!(read.is_err());
     }
 }
 
