@@ -112,6 +112,56 @@ fn version_and_help() {
 }
 
 #[test]
+fn help_is_printed_wherever_it_is_asked_for() {
+    let help = bin().arg("--help").output().unwrap().stdout;
+    let asks: [&[&str]; 8] = [
+        &["-h"],
+        &["serve", "--help"],
+        &["serve", "-h"],
+        &["--title", "Hi", "--help"],
+        &["--title", "Hi", "--sticky", "-h", "--silent"],
+        &["--title", "--help", "--help"],
+        &["--bogus", "--help"],
+        &["--version", "--help"],
+    ];
+    for args in asks {
+        let o = bin().args(args).output().unwrap();
+        assert_eq!(o.status.code(), Some(0), "{args:?}");
+        assert_eq!(o.stdout, help, "{args:?}");
+    }
+}
+
+/// Each command line also ends in a wrong argument, so that no card goes up.
+#[test]
+fn help_as_the_value_of_an_option_is_no_question_for_help() {
+    for option in [
+        "--title",
+        "--body",
+        "--kind",
+        "--timeout",
+        "--action",
+        "--thumbnail",
+        "--corner",
+        "--app-name",
+    ] {
+        for value in ["--help", "-h"] {
+            let args = [option, value, "--bogus"];
+            let o = bin().args(args).output().unwrap();
+            assert_eq!(o.status.code(), Some(2), "{args:?}");
+            assert!(o.stdout.is_empty(), "{args:?}");
+        }
+    }
+    let o = bin()
+        .args(["--title", "--help", "--bogus"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("unknown argument \"--bogus\""), "{err}");
+    let o = bin().args(["serve", "--bogus"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(2), "serve takes no other argument");
+}
+
+#[test]
 fn serve_reports_ready_errors_and_exits_when_stdin_closes() {
     let mut p = Program::serve();
     let r = p.event();

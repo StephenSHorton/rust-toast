@@ -81,15 +81,41 @@ enum Mode {
     Once(Box<Once>),
 }
 
+/// The options that take the argument after them as their value.
+const WITH_VALUE: [&str; 8] = [
+    "--title",
+    "--body",
+    "--kind",
+    "--timeout",
+    "--action",
+    "--thumbnail",
+    "--corner",
+    "--app-name",
+];
+
+/// Whether `--help` or `-h` stands anywhere, other than as an option's value.
+fn wants_help(args: &[String]) -> bool {
+    let mut it = args.iter().map(String::as_str);
+    while let Some(a) = it.next() {
+        if matches!(a, "--help" | "-h") {
+            return true;
+        }
+        if WITH_VALUE.contains(&a) {
+            it.next();
+        }
+    }
+    false
+}
+
 fn parse_args(args: &[String]) -> Result<Option<Mode>, String> {
     let Some(first) = args.first() else {
         return Err("nothing to do".into());
     };
+    if first == "help" || wants_help(args) {
+        println!("{USAGE}\n\n{HELP}");
+        return Ok(None);
+    }
     match first.as_str() {
-        "--help" | "-h" | "help" => {
-            println!("{USAGE}\n\n{HELP}");
-            return Ok(None);
-        }
         "--version" | "-V" => {
             println!("rust-toast {}", env!("CARGO_PKG_VERSION"));
             return Ok(None);
